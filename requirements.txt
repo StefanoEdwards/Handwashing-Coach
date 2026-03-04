@@ -1,0 +1,6 @@
+opencv-python>=4.8.0
+mediapipe>=0.10.0
+numpy>=1.24.0
+
+# Audio (optional but recommended — install one):
+# pip install pyttsx3          # best: offline, works on Windows/Mac/Linux
