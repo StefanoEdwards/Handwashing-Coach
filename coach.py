@@ -71,6 +71,9 @@ class HandWashCoach:
         self.last_two_hands_time = 0
         self.TWO_HAND_GRACE = 1.5  # seconds to keep treating as 2-hand pose
 
+        # Pending timers — tracked so we can cancel them on skip
+        self._pending_timers = []
+
         self.rep_cooldown_until = 0
         self.motion_detected    = False
         self.feedback_text      = "Preparing..."
@@ -126,7 +129,7 @@ class HandWashCoach:
             "hands":           self.current_hands,
             "handedness":      self.current_handedness,
             "completed":       self.completed,
-            "elapsed":         time.time() - self.session_start,
+            "elapsed":         (getattr(self, "session_end", None) or time.time()) - self.session_start,
             "step_times":      self.step_times,
             "motion_detected": self.motion_detected,
         }
@@ -144,7 +147,8 @@ class HandWashCoach:
 
     def skip_step(self):
         if self.state in ("DETECTING", "ANNOUNCING"):
-            self._advance_step()
+            self.audio.clear()
+            self._advance_step(manual=False)
 
     # ── Session flow ──────────────────────────────────────────────────────────
 
@@ -169,7 +173,9 @@ class HandWashCoach:
         self.feedback_color = step["color"]
         self.audio.speak(f"Step {self.step_index + 1}. {step['instruction']}")
         delay = max(3.5, len(step["instruction"]) / 14)
-        threading.Timer(delay, self._begin_detecting).start()
+        t = threading.Timer(delay, self._begin_detecting)
+        self._pending_timers.append(t)
+        t.start()
 
     def _begin_detecting(self):
         self.state          = "DETECTING"
@@ -177,23 +183,34 @@ class HandWashCoach:
         self.feedback_color = (80, 255, 150)
         self.last_speak_time = time.time()
 
-    def _advance_step(self):
+    def _advance_step(self, manual=True):
+        # Cancel any pending announce/detect timers from previous steps
+        for t in self._pending_timers:
+            t.cancel()
+        self._pending_timers.clear()
+
         dur = round(time.time() - (self.step_start or time.time()), 1)
         self.step_times.append(dur)
         self.state          = "CONFIRMED"
         self.feedback_text  = "Step Complete!"
         self.feedback_color = (50, 255, 100)
-        self.audio.speak("Great job! Moving to the next step.")
-        self.step_index += 1
-        threading.Timer(2.2, self._announce_step).start()
+        self.step_index    += 1
+        is_last = self.step_index >= len(WASH_STEPS)
+        if manual and not is_last:
+            self.audio.speak("Great job! Moving to the next step.")
+        delay = 2.2 if manual else 0.3
+        t = threading.Timer(delay, self._announce_step)
+        self._pending_timers.append(t)
+        t.start()
 
     def _finish_session(self):
-        self.state     = "SUMMARY"
-        self.completed = True
-        total = round(time.time() - self.session_start)
+        self.state        = "SUMMARY"
+        self.completed    = True
+        self.session_end  = time.time()   # snapshot so UI and audio use same value
+        total = round(self.session_end - self.session_start)
         mins, secs = divmod(total, 60)
         self.audio.speak(
-            f"Excellent! You completed all six hand washing steps "
+            f"Excellent! You completed all hand washing steps "
             f"in {mins} minutes and {secs} seconds. Your hands are now clean!"
         )
         self.feedback_text  = "All steps complete!"
@@ -223,18 +240,11 @@ class HandWashCoach:
             self.rep_count += 1
             self.no_motion_since = now
             if self.rep_count >= self.target_reps:
-                self._advance_step()
-            elif self.rep_count == self.target_reps // 2:
-                self.audio.speak("Halfway there, keep going!")
-                self.feedback_text  = f"Rep {self.rep_count} / {self.target_reps} halfway!"
-                self.feedback_color = (60, 200, 255)
+                self._advance_step(manual=True)
             else:
                 self.feedback_text  = f"Rep {self.rep_count} / {self.target_reps}"
                 self.feedback_color = (80, 255, 150)
         else:
-            if now - self.last_speak_time > 9:
-                self.audio.speak(WASH_STEPS[self.step_index]["reminder"])
-                self.last_speak_time = now
             if self.rep_count == 0:
                 self.feedback_text  = "Perform the motion shown"
                 self.feedback_color = (180, 180, 80)

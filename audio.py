@@ -1,22 +1,22 @@
 """
-AudioCoach — Text-to-speech with multiple backend support.
-Priority: pyttsx3 → espeak (system) → print fallback
+AudioCoach — Text-to-speech for Windows.
+Uses PowerShell SAPI5 via subprocess — works from any thread reliably.
+Falls back to pyttsx3, then print.
 """
 
 import subprocess
 import threading
 import queue
-import sys
 
 
 class AudioCoach:
     """
-    Non-blocking TTS queue. Speech runs in background thread
+    Non-blocking TTS queue. Speech runs in a background thread
     so it never blocks the video loop.
     """
 
     def __init__(self):
-        self._queue = queue.Queue()
+        self._queue  = queue.Queue()
         self._engine = self._detect_engine()
         self._worker = threading.Thread(target=self._run, daemon=True)
         self._worker.start()
@@ -25,50 +25,47 @@ class AudioCoach:
     def speak(self, text: str):
         """Queue a message for speaking. Non-blocking."""
         print(f"[Coach] {text}")
+        # Clear any queued messages so new instruction plays immediately
+        while not self._queue.empty():
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
         self._queue.put(text)
 
+    def clear(self):
+        """Flush all pending speech — used when skipping a step."""
+        while not self._queue.empty():
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
+
     def _detect_engine(self):
-        # Try pyttsx3
+        # PowerShell SAPI5 — works from any thread on Windows
+        try:
+            result = subprocess.run(
+                ["powershell", "-Command", "Add-Type -AssemblyName System.Speech"],
+                capture_output=True, timeout=5
+            )
+            if result.returncode == 0:
+                return "powershell"
+        except Exception:
+            pass
+
+        # pyttsx3 fallback — may have threading issues on Windows
         try:
             import pyttsx3
-            engine = pyttsx3.init()
-            engine.setProperty('rate', 150)
-            self._pyttsx3_engine = engine
+            self._pyttsx3_engine = pyttsx3.init()
+            self._pyttsx3_engine.setProperty('rate', 150)
             return "pyttsx3"
         except Exception:
             pass
 
-        # Try espeak (Linux)
-        try:
-            result = subprocess.run(["espeak", "--version"],
-                                    capture_output=True, timeout=2)
-            if result.returncode == 0:
-                return "espeak"
-        except Exception:
-            pass
-
-        # Try say (macOS)
-        try:
-            result = subprocess.run(["say", "test"],
-                                    capture_output=True, timeout=3)
-            if result.returncode == 0:
-                return "say"
-        except Exception:
-            pass
-
-        # Try festival (Linux)
-        try:
-            result = subprocess.run(["festival", "--version"],
-                                    capture_output=True, timeout=2)
-            if result.returncode == 0:
-                return "festival"
-        except Exception:
-            pass
-
-        return "print"  # Silent fallback — text shown in terminal
+        return "print"
 
     def _run(self):
-        """Background worker thread processes speech queue."""
+        """Background worker — processes speech queue one at a time."""
         while True:
             try:
                 text = self._queue.get(timeout=1)
@@ -79,30 +76,28 @@ class AudioCoach:
 
     def _say(self, text: str):
         try:
-            if self._engine == "pyttsx3":
-                self._pyttsx3_engine.say(text)
-                self._pyttsx3_engine.runAndWait()
-
-            elif self._engine == "espeak":
+            if self._engine == "powershell":
+                # PowerShell one-liner — reliable from any thread on Windows
+                escaped = text.replace("'", "''")
+                script  = (
+                    "Add-Type -AssemblyName System.Speech; "
+                    "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+                    "$s.Rate = 1; "
+                    f"$s.Speak('{escaped}')"
+                )
                 subprocess.run(
-                    ["espeak", "-s", "145", "-p", "55", text],
-                    capture_output=True, timeout=30
+                    ["powershell", "-NoProfile", "-Command", script],
+                    capture_output=True, timeout=60
                 )
 
-            elif self._engine == "say":
-                subprocess.run(
-                    ["say", "-r", "160", text],
-                    capture_output=True, timeout=30
-                )
-
-            elif self._engine == "festival":
-                proc = subprocess.Popen(
-                    ["festival", "--tts"],
-                    stdin=subprocess.PIPE, capture_output=True
-                )
-                proc.communicate(text.encode(), timeout=30)
-
-            # "print" engine: already printed in speak()
+            elif self._engine == "pyttsx3":
+                # Create a fresh engine each call to avoid thread issues
+                import pyttsx3
+                engine = pyttsx3.init()
+                engine.setProperty('rate', 150)
+                engine.say(text)
+                engine.runAndWait()
+                engine.stop()
 
         except Exception as e:
             print(f"[Audio Error] {e}")
